@@ -16,9 +16,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+#
+# --- ZoomKV 研究向改动（与上游 diff 时请检索 zoomkv）---
+# 在 eager attention 的 softmax 前增加按层 key 侧 additive mask（``zoomkv_key_masks``），
+# 使未选中的 KV 位置 logits 为 -inf。仅 attn_implementation='eager' 时生效。
 from collections.abc import Callable
 from typing import Optional
-
+# 
 import torch
 from torch import nn
 
@@ -204,6 +208,8 @@ def eager_attention_forward(
     attention_mask: torch.Tensor | None,
     scaling: float,
     dropout: float = 0.0,
+    zoomkv_key_mask: torch.Tensor | None = None,
+    zoomkv_collect_key_scores: list[torch.Tensor | None] | None = None,
     **kwargs: Unpack[TransformersKwargs],
 ):
     key_states = repeat_kv(key, module.num_key_value_groups)
@@ -213,7 +219,21 @@ def eager_attention_forward(
     if attention_mask is not None:
         attn_weights = attn_weights + attention_mask
 
+    # ZoomKV：在因果掩码之后、softmax 之前，按 key 维加入 additive mask（未选中的列为 -inf）
+    if zoomkv_key_mask is not None:
+        kv_len = attn_weights.shape[-1]
+        if zoomkv_key_mask.shape[0] != kv_len:
+            raise ValueError(
+                f"zoomkv_key_mask 长度 {zoomkv_key_mask.shape[0]} 与 attention 的 kv 维 {kv_len} 不一致"
+            )
+        m = zoomkv_key_mask.to(device=attn_weights.device, dtype=attn_weights.dtype)
+        attn_weights = attn_weights + m.view(1, 1, 1, -1)
+
     attn_weights = nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query.dtype)
+    if zoomkv_collect_key_scores is not None:
+        li = int(getattr(module, "layer_idx", -1))
+        if 0 <= li < len(zoomkv_collect_key_scores):
+            zoomkv_collect_key_scores[li] = attn_weights[0, :, -1, :].mean(dim=0).detach()
     attn_weights = nn.functional.dropout(attn_weights, p=dropout, training=module.training)
     attn_output = torch.matmul(attn_weights, value_states)
     attn_output = attn_output.transpose(1, 2).contiguous()
@@ -269,20 +289,52 @@ class LlamaAttention(nn.Module):
         if past_key_values is not None:
             key_states, value_states = past_key_values.update(key_states, value_states, self.layer_idx)
 
-        attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
-            self.config._attn_implementation, eager_attention_forward
-        )
+        # ZoomKV：``zoomkv_key_masks`` 形状 [num_hidden_layers, kv_seq_len]，每行 0 允许 / -inf 禁止该 key 列
+        zoomkv_key_masks = kwargs.pop("zoomkv_key_masks", None)
+        per_layer_key_mask: torch.Tensor | None = None
+        if zoomkv_key_masks is not None:
+            if self.config._attn_implementation != "eager":
+                raise ValueError(
+                    "传入 zoomkv_key_masks 时必须使用 attn_implementation='eager'（ZoomKV key 侧掩码仅在 eager 路径实现）。"
+                )
+            per_layer_key_mask = zoomkv_key_masks[self.layer_idx]
+        zoomkv_collect_key_scores = kwargs.pop("zoomkv_collect_key_scores", None)
 
-        attn_output, attn_weights = attention_interface(
-            self,
-            query_states,
-            key_states,
-            value_states,
-            attention_mask,
-            dropout=0.0 if not self.training else self.attention_dropout,
-            scaling=self.scaling,
-            **kwargs,
-        )
+        if zoomkv_collect_key_scores is not None and self.config._attn_implementation == "eager":
+            # ZoomKV(native): 为保证 collector 参数不被通用接口过滤，eager 路径直接调用底层实现。
+            attn_output, attn_weights = eager_attention_forward(
+                self,
+                query_states,
+                key_states,
+                value_states,
+                attention_mask,
+                dropout=0.0 if not self.training else self.attention_dropout,
+                scaling=self.scaling,
+                zoomkv_key_mask=per_layer_key_mask,
+                zoomkv_collect_key_scores=zoomkv_collect_key_scores,
+                **kwargs,
+            )
+        else:
+            attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
+                self.config._attn_implementation, eager_attention_forward
+            )
+            attn_output, attn_weights = attention_interface(
+                self,
+                query_states,
+                key_states,
+                value_states,
+                attention_mask,
+                dropout=0.0 if not self.training else self.attention_dropout,
+                scaling=self.scaling,
+                zoomkv_key_mask=per_layer_key_mask,
+                zoomkv_collect_key_scores=zoomkv_collect_key_scores,
+                **kwargs,
+            )
+        # ZoomKV(native): 直接在 attention 内部导出每层 key 侧聚合分数 [K]（head 均值，取最后 query）。
+        if zoomkv_collect_key_scores is not None and attn_weights is not None:
+            if isinstance(zoomkv_collect_key_scores, list) and self.layer_idx < len(zoomkv_collect_key_scores):
+                if zoomkv_collect_key_scores[self.layer_idx] is None:
+                    zoomkv_collect_key_scores[self.layer_idx] = attn_weights[0, :, -1, :].mean(dim=0).detach()
 
         attn_output = attn_output.reshape(*input_shape, -1).contiguous()
         attn_output = self.o_proj(attn_output)
@@ -384,6 +436,11 @@ class LlamaModel(LlamaPreTrainedModel):
     ) -> BaseModelOutputWithPast:
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
+        return_zoomkv_key_scores = bool(kwargs.pop("return_zoomkv_key_scores", False))
+        zoomkv_key_scores_per_layer: list[torch.Tensor | None] | None = None
+        if return_zoomkv_key_scores:
+            zoomkv_key_scores_per_layer = [None for _ in range(self.config.num_hidden_layers)]
+            kwargs["zoomkv_collect_key_scores"] = zoomkv_key_scores_per_layer
 
         if inputs_embeds is None:
             inputs_embeds: torch.Tensor = self.embed_tokens(input_ids)
@@ -419,10 +476,13 @@ class LlamaModel(LlamaPreTrainedModel):
             )
 
         hidden_states = self.norm(hidden_states)
-        return BaseModelOutputWithPast(
+        out = BaseModelOutputWithPast(
             last_hidden_state=hidden_states,
             past_key_values=past_key_values,
         )
+        if return_zoomkv_key_scores and zoomkv_key_scores_per_layer is not None:
+            out["zoomkv_key_scores"] = zoomkv_key_scores_per_layer
+        return out
 
 
 @auto_docstring
@@ -471,6 +531,7 @@ class LlamaForCausalLM(LlamaPreTrainedModel, GenerationMixin):
         >>> tokenizer.batch_decode(generate_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)[0]
         "Hey, are you conscious? Can you talk to me?\nI'm not conscious, but I can talk to you."
         ```"""
+        return_zoomkv_key_scores = bool(kwargs.get("return_zoomkv_key_scores", False))
         outputs: BaseModelOutputWithPast = self.model(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -490,13 +551,16 @@ class LlamaForCausalLM(LlamaPreTrainedModel, GenerationMixin):
         if labels is not None:
             loss = self.loss_function(logits=logits, labels=labels, vocab_size=self.config.vocab_size, **kwargs)
 
-        return CausalLMOutputWithPast(
+        out = CausalLMOutputWithPast(
             loss=loss,
             logits=logits,
             past_key_values=outputs.past_key_values,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
         )
+        if return_zoomkv_key_scores:
+            out["zoomkv_key_scores"] = outputs.get("zoomkv_key_scores", None)
+        return out
 
 
 class LlamaForSequenceClassification(GenericForSequenceClassification, LlamaPreTrainedModel): ...
